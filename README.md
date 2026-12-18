@@ -5,6 +5,8 @@
 
 **A service that loads hourly power-grid data for seven U.S. grid operators every night, catches what goes wrong, and uses Claude to explain each problem and suggest a fix.**
 
+**Live status page:** [dkparker17.github.io/grid-ingest-triage](https://dkparker17.github.io/grid-ingest-triage/), rebuilt after every nightly run
+
 `Python` · `FastAPI` · `PostgreSQL` · `Docker` · `GitHub Actions` · `Claude API` · `pytest` · built with Claude Code
 
 ![A forecast error found in live data and diagnosed by Claude](docs/screenshots/triage.png)
@@ -30,6 +32,8 @@ flowchart LR
     claude -->|cause, owner,<br/>severity, fix| errors
     grid --> api["FastAPI"]
     errors --> api
+    grid --> page["Public status page"]
+    errors --> page
 ```
 
 1. **Fetch** demand, day-ahead forecast and generation by fuel for each region. Timeouts, rate limits and server errors are retried with backoff. Every request is logged.
@@ -130,7 +134,7 @@ The API has no login, so Docker Compose only exposes it to your own machine.
 
 ## Tests
 
-97 tests cover retries, paging, the data checks, triage, the API and the chaos mode. They use a real Postgres database but never call EIA or Claude.
+110 tests cover retries, paging, the data checks, triage, the API, the status page and the chaos mode. They use a real Postgres database but never call EIA or Claude.
 
 ```
 python -m venv .venv
@@ -144,7 +148,9 @@ Tests that need Postgres are skipped unless `RUN_DB_TESTS=1` is set and the Comp
 
 ## Nightly run
 
-[`nightly.yml`](.github/workflows/nightly.yml) runs at 12:23 UTC, or by hand from the Actions tab, and writes to a hosted Postgres database on Neon. In a fork, add three repository secrets: `EIA_API_KEY`, `ANTHROPIC_API_KEY` and `NEON_DATABASE_URL`.
+[`nightly.yml`](.github/workflows/nightly.yml) runs at 12:23 UTC, or by hand from the Actions tab, and writes to a hosted Postgres database on Neon. It then publishes a [status page](https://dkparker17.github.io/grid-ingest-triage/) to GitHub Pages: a plain HTML file with no keys and no connection to the database. To preview it locally, run `python -m grid_ingest report` and open `site/index.html`.
+
+In a fork, set **Settings → Pages → Source** to **GitHub Actions** and add three repository secrets: `EIA_API_KEY`, `ANTHROPIC_API_KEY` and `NEON_DATABASE_URL`.
 
 ## Layout
 
@@ -156,6 +162,7 @@ src/grid_ingest/
   triage.py     Claude prompt, validation and fallback
   pipeline.py   chooses the hours, then runs the steps in order
   api.py        FastAPI endpoints
+  report.py     builds the public status page
   chaos.py      fault injection
 migrations/     Alembic database migrations
 tests/

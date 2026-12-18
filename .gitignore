@@ -1,6 +1,9 @@
 # Secrets
 .env
 
+# Built status page
+site/
+
 # Python
 .venv/
 __pycache__/

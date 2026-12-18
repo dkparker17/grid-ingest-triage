@@ -63,6 +63,7 @@ Each error that needs judgment goes to Claude Haiku once, along with the request
 4. Validate each row with Pydantic, convert to UTC, and run the data checks (gaps, duplicates, impossible values, outliers against forecast, revisions).
 5. Upsert clean rows into `grid_hourly`, group the remaining errors by signature, and send one example per group to Claude for triage.
 6. Serve everything through FastAPI: `POST /ingest`, `GET /runs`, `GET /errors?severity=high`, `GET /grid/{region}?start=&end=`, `GET /health`. The auto-generated Swagger page is the demo.
+7. Publish a public status page after each nightly run: whether it worked, demand against forecast for each region, and recent problems with Claude's diagnosis. It is a static file on GitHub Pages, so it exposes no keys and no database.
 
 **Stack:** Python, FastAPI, httpx, tenacity, Pydantic, PostgreSQL, SQLAlchemy + Alembic, Anthropic Python SDK, Docker Compose, pytest + respx (mocked HTTP), ruff.
 
