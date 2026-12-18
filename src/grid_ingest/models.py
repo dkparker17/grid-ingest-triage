@@ -3,7 +3,9 @@ from typing import Any
 
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Identity, Index, MetaData, func
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+REVIEW_BELOW = 0.7  # triage less confident than this needs a person to check it
 
 
 class Base(DeclarativeBase):
@@ -22,12 +24,13 @@ class Base(DeclarativeBase):
 class IngestRun(Base):
     __tablename__ = "ingest_runs"
     __table_args__ = (
-        CheckConstraint("status IN ('running', 'succeeded', 'failed')", name="status"),
+        CheckConstraint("status IN ('running', 'succeeded', 'partial', 'failed')", name="status"),
     )
 
     id: Mapped[int] = mapped_column(Identity(), primary_key=True)
     started_at: Mapped[datetime] = mapped_column(server_default=func.now())
     finished_at: Mapped[datetime | None]
+    # partial: finished, but at least one region or dataset could not be loaded
     status: Mapped[str] = mapped_column(server_default="running")
     window_start: Mapped[datetime]
     window_end: Mapped[datetime]
@@ -111,3 +114,13 @@ class Error(Base):
     severity: Mapped[str | None] = mapped_column(index=True)
     suggested_fix: Mapped[str | None]
     confidence: Mapped[float | None]
+
+    run: Mapped[IngestRun] = relationship()
+
+    @property
+    def injected(self) -> bool:
+        return self.run.chaos
+
+    @property
+    def needs_review(self) -> bool:
+        return self.confidence is not None and self.confidence < REVIEW_BELOW

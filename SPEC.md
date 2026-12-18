@@ -12,9 +12,9 @@ A containerized Python service that pulls hourly power-grid data for the seven m
 
 - **Why this API:** it's free with a key, it's real and messy, and it's federal data used across the energy industry. [EIA's docs](https://www.eia.gov/opendata/documentation.php) require a free personal key passed as `api_key`.
 - **Datasets pulled per region:** hourly demand, day-ahead demand forecast, and net generation by fuel type (gas, wind, solar, coal, nuclear, hydro).
-- **Scale:** 7 regions × 3 datasets × 24 hours, plus a 48-hour lookback each night. Regions span four time zones, which makes the timezone and DST checks matter.
+- **Scale:** 7 regions × 3 datasets × 24 hours, plus a 48-hour lookback each night. Regions span three time zones, which makes the timezone and DST checks matter.
 - **Output:** PostgreSQL tables for `grid_hourly`, `ingest_runs`, `api_calls` and `errors`, exposed through FastAPI endpoints.
-- **Fault injection:** a `--chaos` flag simulates timeouts, 429s, 500s, an expired key and malformed JSON, so every error path gets exercised and tested.
+- **Fault injection:** a `--chaos` flag simulates failures so every error path gets exercised and tested. On its own it injects every type the run can survive; `--chaos expired_key` tests the one that stops the run. Chaos runs never write to `grid_hourly`, so injected values can't be mistaken for real ones.
 
 ## Errors it handles
 
@@ -26,12 +26,12 @@ The service handles twelve error types in four groups. Simple rules handle the o
 | HTTP 429 rate limit | Transport | Too many requests | Rule: wait, then retry |
 | HTTP 5xx | Transport | 500, 503 from EIA | Rule: retry; AI triage if it persists |
 | Missing or invalid API key | Auth | 403 on every call | Rule: stop the run, alert |
-| Bad route or facet | Request | 400 on a typo'd `respondent` | AI triage |
+| Bad route or facet | Request | A typo'd `respondent`: EIA answers 200 with zero rows | AI triage |
 | Truncated page | Pagination | Response hits the row cap, more data exists | Rule: page with `offset` |
-| Malformed response / schema drift | Response | Missing `data` key, numbers as strings | AI triage |
+| Malformed response / schema drift | Response | Missing `data` key, value that isn't a number (EIA always sends numbers as strings) | AI triage |
 | Missing hours | Data | Gap in the hourly series | AI triage |
-| Duplicate hour | Data | Two rows for 1 AM on the DST fall-back day | AI triage |
-| Impossible value | Data | Negative or zero demand | AI triage |
+| Duplicate hour | Data | Two rows for 1 AM on the DST fall-back day, if local times lose their UTC offset | AI triage |
+| Impossible value | Data | Negative or zero demand (slightly negative generation is normal) | AI triage |
 | Outlier | Data | Demand 40% off the day-ahead forecast | AI triage |
 | Revised history | Data | A past hour's value changed since the last run | AI triage |
 
@@ -66,7 +66,7 @@ Each error that needs judgment goes to Claude Haiku once, along with the request
 
 **Stack:** Python, FastAPI, httpx, tenacity, Pydantic, PostgreSQL, SQLAlchemy + Alembic, Anthropic Python SDK, Docker Compose, pytest + respx (mocked HTTP), ruff.
 
-**Runs on:** Docker Compose locally (`docker compose up` starts the API and Postgres). GitHub Actions has two workflows: CI on every push (ruff + pytest) and a nightly scheduled ingest, with the EIA and Claude keys stored as repository secrets.
+**Runs on:** Docker Compose locally (`docker compose up` starts the API and Postgres). GitHub Actions has two workflows: CI on every push (ruff + pytest) and a nightly scheduled ingest, with the EIA key, Claude key and database URL stored as repository secrets. The nightly run writes to a hosted Postgres database on Neon, because GitHub's runners keep nothing between runs.
 
 ## Build plan
 
