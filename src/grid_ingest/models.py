@@ -5,6 +5,8 @@ from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Identity, Index, M
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+REVIEW_BELOW = 0.7  # triage less confident than this needs a person to check it
+
 
 class Base(DeclarativeBase):
     # Every timestamp carries a time zone. Hours are stored in UTC.
@@ -112,3 +114,7 @@ class Error(Base):
     severity: Mapped[str | None] = mapped_column(index=True)
     suggested_fix: Mapped[str | None]
     confidence: Mapped[float | None]
+
+    @property
+    def needs_review(self) -> bool:
+        return self.confidence is not None and self.confidence < REVIEW_BELOW

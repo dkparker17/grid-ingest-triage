@@ -53,7 +53,7 @@ class ChaosTransport(httpx.BaseTransport):
         params = request.url.params
         target = tuple(value for key, value in params.multi_items() if key.startswith("facets"))
         if target in self._down:
-            return httpx.Response(503, text="chaos: outage")
+            return httpx.Response(503, text="Service Unavailable")
         if target in self._seen:  # a retry or a later page
             return self._inner.handle_request(request)
 
@@ -70,16 +70,18 @@ class ChaosTransport(httpx.BaseTransport):
             case "timeout":
                 raise httpx.ReadTimeout("chaos: timeout", request=request)
             case "rate_limit":
-                return httpx.Response(429, headers={"Retry-After": "1"}, text="chaos: slow down")
+                return httpx.Response(429, headers={"Retry-After": "1"}, text="Too Many Requests")
             case "server_error":
-                return httpx.Response(500, text="chaos: server error")
+                return httpx.Response(500, text="Internal Server Error")
             case "outage":
                 self._down.add(target)
-                return httpx.Response(503, text="chaos: outage")
+                return httpx.Response(503, text="Service Unavailable")
             case "malformed":
-                return httpx.Response(200, json={"response": {"warning": "chaos: no data key"}})
+                return httpx.Response(
+                    200, json={"response": {"total": "72", "frequency": "hourly"}}
+                )
             case "expired_key":
-                return httpx.Response(403, text="chaos: API_KEY_INVALID")
+                return httpx.Response(403, json={"error": {"code": "API_KEY_INVALID"}})
             case "bad_region":
                 # Sent to EIA for real, to get its real answer to a typo.
                 url = request.url.copy_set_param("facets[respondent][]", "TYPO")

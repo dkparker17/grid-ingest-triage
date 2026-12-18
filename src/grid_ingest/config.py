@@ -10,6 +10,7 @@ class Settings(BaseSettings):
     # Matches the Postgres service in docker-compose.yml.
     database_url: str = "postgresql+psycopg://grid:grid@localhost:5432/grid"
     eia_api_key: SecretStr = SecretStr("")
+    anthropic_api_key: SecretStr = SecretStr("")
 
 
 settings = Settings()
