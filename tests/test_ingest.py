@@ -3,87 +3,86 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
-import respx
 from sqlalchemy import func, select
 
-from grid_ingest import eia
 from grid_ingest.chaos import SURVIVABLE, ChaosTransport
+from grid_ingest.eia import AuthError
 from grid_ingest.ingest import run_ingest
 from grid_ingest.models import ApiCall, Error, GridHourly, IngestRun
 
 # Long before EIA-930 data exists, so it never collides with real rows.
 START = datetime(2000, 1, 1, tzinfo=UTC)
 END = START + timedelta(days=1)
+ALL_ROWS = 7 * 8 * 24  # regions x series x hours
 
 
-def fake_eia(value):
-    """Answer each request with one hour per requested series."""
-
-    def respond(request):
-        params = request.url.params
-        facet = "type" if "region-data" in request.url.path else "fueltype"
-        rows = [
-            {"period": params["start"], facet: code, "value": value}
-            for code in params.get_list(f"facets[{facet}][]")
-        ]
-        return httpx.Response(200, json={"response": {"total": str(len(rows)), "data": rows}})
-
-    respx.get(url__startswith=eia.BASE_URL).mock(side_effect=respond)
-
-
-def ingest(session):
-    with httpx.Client() as http:
-        return run_ingest(session, http, "secret-key", START, END)
+def reply(request, value="100"):
+    """Answer like EIA: every hour of START's day for each series asked for."""
+    params = request.url.params
+    facet = "type" if "region-data" in request.url.path else "fueltype"
+    rows = [
+        {"period": f"2000-01-01T{hour:02}", facet: code, "value": value}
+        for hour in range(24)
+        for code in params.get_list(f"facets[{facet}][]")
+    ]
+    if params["facets[respondent][]"] == "TYPO":
+        rows = []
+    page = rows[int(params["offset"]) :]
+    return httpx.Response(200, json={"response": {"total": str(len(rows)), "data": page}})
 
 
-def stored(session):
-    return session.scalar(select(func.count()).where(GridHourly.hour_utc == START))
+def ingest(session, value="100", transport=None, chaos=False):
+    transport = transport or httpx.MockTransport(lambda request: reply(request, value))
+    with httpx.Client(transport=transport) as http:
+        return run_ingest(session, http, "secret-key", START, END, chaos=chaos)
 
 
-@respx.mock
-def test_rerun_adds_no_duplicates(session):
-    fake_eia("100")
-    first = ingest(session)
-    second = ingest(session)
-
-    # 7 regions x (demand + forecast + 6 fuels)
-    assert (first.status, first.rows_upserted) == ("succeeded", 56)
-    assert (second.status, second.rows_upserted) == ("succeeded", 0)
-    assert stored(session) == 56
-    assert session.scalar(select(func.count()).where(ApiCall.run_id == first.id)) == 21
-
-
-@respx.mock
-def test_changed_values_are_updated(session):
-    fake_eia("100")
-    ingest(session)
-    fake_eia("250")
-    second = ingest(session)
-
-    assert second.rows_upserted == 56
-    assert stored(session) == 56
-    values = session.scalars(select(GridHourly.value_mwh).where(GridHourly.hour_utc == START))
-    assert set(values) == {250.0}
-
-
-@respx.mock
-def test_empty_values_are_not_stored(session):
-    fake_eia(None)
-
-    assert ingest(session).rows_upserted == 0
-    assert stored(session) == 0
+def count_stored(session):
+    in_window = (GridHourly.hour_utc >= START) & (GridHourly.hour_utc < END)
+    return session.scalar(select(func.count()).where(in_window))
 
 
 def errors(session, run):
     return session.scalars(select(Error).where(Error.run_id == run.id)).all()
 
 
-@respx.mock
-def test_rejected_key_stops_the_run(session):
-    respx.get(url__startswith=eia.BASE_URL).respond(403)
+def test_rerun_adds_no_duplicates(session):
+    first = ingest(session)
+    second = ingest(session)
 
-    with pytest.raises(eia.AuthError):
-        ingest(session)
+    assert (first.status, first.rows_upserted) == ("succeeded", ALL_ROWS)
+    assert (second.status, second.rows_upserted) == ("succeeded", 0)
+    assert count_stored(session) == ALL_ROWS
+    assert errors(session, first) == errors(session, second) == []
+    assert session.scalar(select(func.count()).where(ApiCall.run_id == first.id)) == 21
+
+
+def test_revisions_are_stored_and_reported_every_time(session):
+    ingest(session, "100")
+    for value in ("250", "100"):
+        run = ingest(session, value)
+
+        assert run.rows_upserted == ALL_ROWS
+        assert {e.error_type for e in errors(session, run)} == {"revised_value"}
+        assert len(errors(session, run)) == ALL_ROWS
+    stored = select(GridHourly.value_mwh).where(GridHourly.hour_utc == START)
+    assert set(session.scalars(stored)) == {100.0}
+
+
+def test_lasting_data_problem_is_reported_once(session):
+    first = ingest(session, None)
+    second = ingest(session, None)
+
+    assert first.rows_upserted == 0
+    assert len(errors(session, first)) == ALL_ROWS
+    assert errors(session, second) == []
+    # Grouped for triage by series: 8 Claude calls, not 1,344.
+    assert len({e.signature for e in errors(session, first)}) == 8
+
+
+def test_rejected_key_stops_the_run(session):
+    with pytest.raises(AuthError):
+        ingest(session, transport=httpx.MockTransport(lambda _: httpx.Response(403)))
 
     run = session.scalars(select(IngestRun).order_by(IngestRun.id.desc())).first()
     assert run.status == "failed"
@@ -94,14 +93,14 @@ def test_rejected_key_stops_the_run(session):
     assert (error.error_type, error.triage_status) == ("auth", "not_needed")
 
 
-@respx.mock
 def test_one_bad_region_does_not_stop_the_rest(session):
-    respx.get(url__startswith=eia.BASE_URL, params={"facets[respondent][]": "MISO"}).respond(503)
-    fake_eia("100")
+    def respond(request):
+        down = request.url.params["facets[respondent][]"] == "MISO"
+        return httpx.Response(503) if down else reply(request)
 
-    run = ingest(session)
+    run = ingest(session, transport=httpx.MockTransport(respond))
 
-    assert (run.status, run.rows_upserted) == ("partial", 48)
+    assert (run.status, run.rows_upserted) == ("partial", ALL_ROWS * 6 // 7)
     saved = errors(session, run)
     assert len(saved) == 3
     # One shared signature, so one Claude call.
@@ -112,41 +111,32 @@ def test_one_bad_region_does_not_stop_the_rest(session):
     assert session.get(ApiCall, saved[0].api_call_id).attempt == 4
 
 
-@pytest.mark.parametrize("seed", range(5))
-def test_chaos_run_survives_every_kind(session, seed):
-    def respond(request):
-        if request.url.params["facets[respondent][]"] == "TYPO":
-            return httpx.Response(200, json={"response": {"total": "0", "data": []}})
-        params = request.url.params
-        facet = "type" if "region-data" in request.url.path else "fueltype"
-        rows = [
-            {"period": f"2000-01-01T{hour:02}", facet: code, "value": "100"}
-            for hour in range(24)
-            for code in params.get_list(f"facets[{facet}][]")
-        ]
-        page = rows[int(params["offset"]) :]
-        return httpx.Response(200, json={"response": {"total": str(len(rows)), "data": page}})
+@pytest.mark.parametrize("seed", range(10))
+def test_chaos_run_catches_every_kind_and_stores_nothing(session, seed):
+    ingest(session)
+    transport = ChaosTransport(SURVIVABLE, httpx.MockTransport(reply), random.Random(seed))
 
-    transport = ChaosTransport(SURVIVABLE, httpx.MockTransport(respond), random.Random(seed))
-    with httpx.Client(transport=transport) as http:
-        run = run_ingest(session, http, "secret-key", START, END, chaos=True)
+    run = ingest(session, transport=transport, chaos=True)
 
     assert sorted(transport.injected) == sorted(SURVIVABLE)
-    assert (run.status, run.chaos) == ("partial", True)
-    # Retries and paging absorb the other four kinds.
-    assert sorted(e.error_type for e in errors(session, run)) == [
+    assert (run.status, run.chaos, run.rows_upserted) == ("partial", True, 0)
+    # Retries and paging absorb the timeout, rate limit, 500 and truncated page.
+    assert {e.error_type for e in errors(session, run)} == {
         "empty_response",
         "malformed_response",
         "server_error",
-    ]
-    lost = {(e.region, e.detail["dataset"]) for e in errors(session, run)}
-    expected = 7 * 8 * 24 - sum(24 * len(eia.DATASETS[d].series) for _, d in lost)
-    assert run.rows_upserted == expected
+        "missing_hour",
+        "duplicate_hour",
+        "impossible_value",
+        "outlier",
+        "revised_value",
+    }
+    values = select(GridHourly.value_mwh).where(GridHourly.hour_utc >= START)
+    assert set(session.scalars(values.where(GridHourly.hour_utc < END))) == {100.0}
 
 
 def test_chaos_expired_key_stops_the_run(session):
-    transport = ChaosTransport(
-        ["expired_key"], httpx.MockTransport(lambda _: httpx.Response(400)), random.Random(1)
-    )
-    with httpx.Client(transport=transport) as http, pytest.raises(eia.AuthError):
-        run_ingest(session, http, "secret-key", START, END, chaos=True)
+    transport = ChaosTransport(["expired_key"], httpx.MockTransport(reply))
+
+    with pytest.raises(AuthError):
+        ingest(session, transport=transport, chaos=True)

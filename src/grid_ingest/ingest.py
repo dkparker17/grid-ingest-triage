@@ -4,10 +4,11 @@ import logging
 from datetime import UTC, datetime
 
 import httpx
-from sqlalchemy import func
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
+from grid_ingest.checks import Finding, Key, check_region
 from grid_ingest.eia import DATASETS, REGIONS, AuthError, EiaClient, EiaError, Reading
 from grid_ingest.models import ApiCall, Error, GridHourly, IngestRun
 
@@ -24,8 +25,8 @@ def run_ingest(
 ) -> IngestRun:
     """Load every region and dataset for the UTC hours from start up to, not including, end.
 
-    A request that still fails after its retries is saved to errors and skipped. A rejected
-    API key stops the run.
+    Failed requests and bad data are saved to errors and the run carries on. Only a rejected
+    API key stops it. A chaos run does everything except write to grid_hourly.
     """
     run = IngestRun(window_start=start, window_end=end, rows_upserted=0, chaos=chaos)
     session.add(run)
@@ -42,21 +43,26 @@ def run_ingest(
     status = "succeeded"
     try:
         for region in REGIONS:
+            fetched: dict[str, list[Reading]] = {}
             for dataset in DATASETS:
-                received = 0
                 try:
-                    for readings in client.fetch(region, dataset, start, end):
-                        received += len(readings)
-                        run.rows_upserted += upsert(session, run_id, region, readings)
-                        session.commit()
+                    pages = client.fetch(region, dataset, start, end)
+                    fetched[dataset] = [reading for page in pages for reading in page]
                 except EiaError as exc:
-                    save_error(session, run_id, region, dataset, exc)
+                    save_request_error(session, run_id, region, dataset, exc)
                     if isinstance(exc, AuthError):
                         raise
                     status = "partial"
                     logger.error("%s", exc)
-                else:
-                    logger.info("%s %s: %d readings", region, dataset, received)
+
+            stored = stored_values(session, region, start, end)
+            clean, findings = check_region(region, fetched, stored, start, end)
+            if not chaos:  # injected values must never reach grid_hourly
+                run.rows_upserted += upsert(session, run_id, region, clean)
+                findings = drop_already_reported(session, region, start, end, findings)
+            save_findings(session, run_id, region, findings)
+            session.commit()
+            logger.info("%s: %d readings, %d problems", region, len(clean), len(findings))
     except Exception as exc:
         session.rollback()
         run.status = "failed"
@@ -70,14 +76,16 @@ def run_ingest(
     return run
 
 
-def save_error(session: Session, run_id: int, region: str, dataset: str, error: EiaError) -> None:
+def save_request_error(
+    session: Session, run_id: int, region: str, dataset: str, error: EiaError
+) -> None:
     status_code = error.call.status_code
     session.add(
         Error(
             run_id=run_id,
             api_call_id=error.call.id,
             error_type=error.error_type,
-            signature=f"{error.error_type}:{status_code or '-'}:-",
+            signature=signature(error.error_type, status_code),
             region=region,
             detail={
                 "message": str(error),
@@ -92,15 +100,66 @@ def save_error(session: Session, run_id: int, region: str, dataset: str, error: 
     session.commit()
 
 
+def stored_values(
+    session: Session, region: str, start: datetime, end: datetime
+) -> dict[Key, float]:
+    rows = session.execute(
+        select(GridHourly.series, GridHourly.hour_utc, GridHourly.value_mwh).where(
+            GridHourly.region == region, GridHourly.hour_utc >= start, GridHourly.hour_utc < end
+        )
+    )
+    return {(series, hour): value for series, hour, value in rows}
+
+
+def drop_already_reported(
+    session: Session, region: str, start: datetime, end: datetime, findings: list[Finding]
+) -> list[Finding]:
+    """The lookback sees each hour several times. Report a problem only the first time.
+
+    Revisions are always kept, since each one is a new change.
+    """
+    rows = session.execute(
+        select(Error.error_type, Error.series, Error.hour_utc)
+        .join(IngestRun, Error.run_id == IngestRun.id)
+        .where(
+            IngestRun.chaos.is_(False),
+            Error.region == region,
+            Error.hour_utc >= start,
+            Error.hour_utc < end,
+        )
+    )
+    reported = {tuple(row) for row in rows}
+    return [
+        finding
+        for finding in findings
+        if finding.error_type == "revised_value"
+        or (finding.error_type, finding.series, finding.hour_utc) not in reported
+    ]
+
+
+def signature(error_type: str, status_code: int | None = None, field: str | None = None) -> str:
+    """Errors that share a signature are triaged together, with one Claude call."""
+    return f"{error_type}:{status_code or '-'}:{field or '-'}"
+
+
+def save_findings(session: Session, run_id: int, region: str, findings: list[Finding]) -> None:
+    session.add_all(
+        Error(
+            run_id=run_id,
+            error_type=finding.error_type,
+            signature=signature(finding.error_type, field=finding.series),
+            region=region,
+            series=finding.series,
+            hour_utc=finding.hour_utc,
+            detail=finding.detail,
+        )
+        for finding in findings
+    )
+
+
 def upsert(session: Session, run_id: int, region: str, readings: list[Reading]) -> int:
     """Insert new hours and update changed ones. Returns how many rows were written."""
-    rows = [
-        {"region": region, "run_id": run_id, **reading._asdict()}
-        for reading in readings
-        if reading.value_mwh is not None
-    ]
-    if len(rows) < len(readings):
-        logger.warning("%s: skipped %d empty values", region, len(readings) - len(rows))
+    rows = [{"region": region, "run_id": run_id, **reading._asdict()} for reading in readings]
     if not rows:
         return 0
     stmt = insert(GridHourly).values(rows)
