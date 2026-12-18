@@ -2,6 +2,7 @@ import argparse
 import logging
 import sys
 from datetime import UTC, date, datetime
+from pathlib import Path
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -13,6 +14,7 @@ from grid_ingest.eia import EiaError
 from grid_ingest.ingest import RunInProgress, start_run
 from grid_ingest.models import Error, IngestRun
 from grid_ingest.pipeline import choose_window, execute
+from grid_ingest.report import build_page
 
 
 def main() -> int:
@@ -32,7 +34,17 @@ def main() -> int:
         metavar="KIND",
         help=f"inject failures: {', '.join(KINDS)} (default: all but expired_key)",
     )
+    report = commands.add_parser("report", help="build the status page from the database")
+    report.add_argument("--out", type=Path, default=Path("site/index.html"), metavar="FILE")
     args = parser.parse_args()
+
+    if args.command == "report":
+        with Session(engine) as session:
+            page = build_page(session, datetime.now(UTC))
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(page, encoding="utf-8")
+        print(f"Wrote {args.out}")
+        return 0
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     logging.getLogger("httpx2").setLevel(logging.WARNING)  # one line per Claude call

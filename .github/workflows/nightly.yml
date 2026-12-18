@@ -19,6 +19,8 @@ jobs:
   ingest:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      page: ${{ steps.upload.outcome }}
     env:
       DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
       EIA_API_KEY: ${{ secrets.EIA_API_KEY }}
@@ -37,7 +39,8 @@ jobs:
             if [ -z "${!name}" ]; then echo "::error::The secret for $name is missing"; exit 1; fi
           done
       - run: pip install .
-      - run: alembic upgrade head
+      - id: migrate
+        run: alembic upgrade head
       - name: Load grid data and triage errors
         shell: bash # turns on pipefail, so a failed run fails the job
         run: |
@@ -46,3 +49,27 @@ jobs:
       - name: Close the summary
         if: always()
         run: echo '```' >> "$GITHUB_STEP_SUMMARY"
+      # Also after a failed run, so the page can say so
+      - name: Build the status page
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' }}
+        run: python -m grid_ingest report --out site/index.html
+      - id: upload
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' }}
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  publish:
+    needs: ingest
+    if: ${{ !cancelled() && needs.ingest.outputs.page == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
