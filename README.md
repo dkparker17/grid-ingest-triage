@@ -4,7 +4,7 @@
 
 A Python service that pulls hourly data for seven U.S. power-grid operators from the EIA Open Data API into PostgreSQL. Next it will use Claude to triage the errors it finds.
 
-**Status:** loads demand, forecast and generation by fuel for any UTC day. Retries and data checks are next.
+**Status:** loads demand, forecast and generation by fuel for any UTC day. Retries failed requests and records the ones that can't be recovered. Data checks are next.
 
 ## Run it
 
@@ -23,6 +23,8 @@ To load a day of data, add a free [EIA API key](https://www.eia.gov/opendata/) t
 docker compose up -d
 docker compose exec api python -m grid_ingest run --date 2026-12-17
 ```
+
+Add `--chaos` to inject failures (timeouts, rate limits, outages, malformed replies and more) and watch the run recover. `--chaos expired_key` shows a rejected key stopping the run.
 
 ## Develop
 

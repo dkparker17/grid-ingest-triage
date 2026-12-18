@@ -22,12 +22,13 @@ class Base(DeclarativeBase):
 class IngestRun(Base):
     __tablename__ = "ingest_runs"
     __table_args__ = (
-        CheckConstraint("status IN ('running', 'succeeded', 'failed')", name="status"),
+        CheckConstraint("status IN ('running', 'succeeded', 'partial', 'failed')", name="status"),
     )
 
     id: Mapped[int] = mapped_column(Identity(), primary_key=True)
     started_at: Mapped[datetime] = mapped_column(server_default=func.now())
     finished_at: Mapped[datetime | None]
+    # partial: finished, but at least one region or dataset could not be loaded
     status: Mapped[str] = mapped_column(server_default="running")
     window_start: Mapped[datetime]
     window_end: Mapped[datetime]

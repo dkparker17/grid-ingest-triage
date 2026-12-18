@@ -87,22 +87,63 @@ def test_raises_when_rows_run_out_early(client):
 
 
 @pytest.mark.parametrize(
-    ("response", "message"),
+    "failure",
     [
-        (httpx.Response(403, text=f"bad key {KEY}"), "HTTP 403"),
-        (httpx.Response(200, text="<html>"), "unexpected response shape"),
-        (httpx.Response(200, json={"oops": 1}), "unexpected response shape"),
-        (httpx.ReadTimeout(f"timed out: ?api_key={KEY}"), "ReadTimeout"),
+        httpx.ReadTimeout("slow"),
+        httpx.ConnectError("reset"),
+        httpx.Response(500),
+        httpx.Response(503),
     ],
 )
 @respx.mock
-def test_failures_are_logged_without_the_key(client, calls, response, message):
-    respx.get(DEMAND_URL).mock(side_effect=[response])
+def test_retries_with_backoff_until_it_works(client, calls, waits, failure):
+    ok = httpx.Response(200, json=body([row(0)]))
+    respx.get(DEMAND_URL).mock(side_effect=[failure, failure, ok])
 
-    with pytest.raises(EiaError, match=message) as caught:
+    assert len(fetch(client)) == 1
+    assert waits == [1, 2]
+    assert [c.attempt for c in calls] == [1, 2, 3]
+
+
+@pytest.mark.parametrize(("header", "waited"), [("7", 7), ("9999", 60), ("soon", 1), (None, 1)])
+@respx.mock
+def test_rate_limit_waits_as_long_as_eia_asks(client, waits, header, waited):
+    limited = httpx.Response(429, headers={"Retry-After": header} if header else {})
+    respx.get(DEMAND_URL).mock(side_effect=[limited, httpx.Response(200, json=body([row(0)]))])
+
+    fetch(client)
+
+    assert waits == [waited]
+
+
+@pytest.mark.parametrize(
+    ("reply", "error_type", "attempts"),
+    [
+        ({"side_effect": httpx.ReadTimeout(f"?api_key={KEY}")}, "connection", 4),
+        ({"return_value": httpx.Response(429)}, "rate_limit", 4),
+        ({"return_value": httpx.Response(503)}, "server_error", 4),
+        ({"return_value": httpx.Response(403, text=f"bad key {KEY}")}, "auth", 1),
+        ({"return_value": httpx.Response(400)}, "bad_request", 1),
+        ({"return_value": httpx.Response(200, json=body([]))}, "empty_response", 1),
+        ({"return_value": httpx.Response(200, text="<html>")}, "malformed_response", 1),
+        ({"return_value": httpx.Response(200, json={"oops": 1})}, "malformed_response", 1),
+        (
+            {"return_value": httpx.Response(200, json=body([row(0, "n/a")]))},
+            "malformed_response",
+            1,
+        ),
+    ],
+)
+@respx.mock
+def test_lasting_failures(client, calls, reply, error_type, attempts):
+    respx.get(DEMAND_URL).mock(**reply)
+
+    with pytest.raises(EiaError) as caught:
         fetch(client)
 
-    [call] = calls
-    assert KEY not in f"{call.url} {call.params} {call.response_body} {call.exception}"
-    assert KEY not in str(caught.value)
-    assert caught.value.__context__ is None or KEY not in str(caught.value.__context__)
+    assert caught.value.error_type == error_type
+    assert caught.value.call is calls[-1]
+    assert len(calls) == attempts
+    for call in calls:
+        assert KEY not in f"{call.url} {call.params} {call.response_body} {call.exception}"
+    assert KEY not in f"{caught.value} {caught.value.__context__}"
