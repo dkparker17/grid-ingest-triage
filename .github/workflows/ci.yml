@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17
+        image: postgres:18 # same version as Neon
         env:
           POSTGRES_USER: grid
           POSTGRES_PASSWORD: grid

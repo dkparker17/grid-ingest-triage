@@ -3,7 +3,7 @@ from typing import Any
 
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Identity, Index, MetaData, func
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 REVIEW_BELOW = 0.7  # triage less confident than this needs a person to check it
 
@@ -114,6 +114,12 @@ class Error(Base):
     severity: Mapped[str | None] = mapped_column(index=True)
     suggested_fix: Mapped[str | None]
     confidence: Mapped[float | None]
+
+    run: Mapped[IngestRun] = relationship()
+
+    @property
+    def injected(self) -> bool:
+        return self.run.chaos
 
     @property
     def needs_review(self) -> bool:

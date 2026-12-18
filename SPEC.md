@@ -66,7 +66,7 @@ Each error that needs judgment goes to Claude Haiku once, along with the request
 
 **Stack:** Python, FastAPI, httpx, tenacity, Pydantic, PostgreSQL, SQLAlchemy + Alembic, Anthropic Python SDK, Docker Compose, pytest + respx (mocked HTTP), ruff.
 
-**Runs on:** Docker Compose locally (`docker compose up` starts the API and Postgres). GitHub Actions has two workflows: CI on every push (ruff + pytest) and a nightly scheduled ingest, with the EIA and Claude keys stored as repository secrets.
+**Runs on:** Docker Compose locally (`docker compose up` starts the API and Postgres). GitHub Actions has two workflows: CI on every push (ruff + pytest) and a nightly scheduled ingest, with the EIA key, Claude key and database URL stored as repository secrets. The nightly run writes to a hosted Postgres database on Neon, because GitHub's runners keep nothing between runs.
 
 ## Build plan
 

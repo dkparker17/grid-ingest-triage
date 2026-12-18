@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 
 from grid_ingest.chaos import SURVIVABLE, ChaosTransport
 from grid_ingest.eia import AuthError
-from grid_ingest.ingest import run_ingest
+from grid_ingest.ingest import RunInProgress, run_ingest, start_run
 from grid_ingest.models import ApiCall, Error, GridHourly, IngestRun
 
 # Long before EIA-930 data exists, so it never collides with real rows.
@@ -34,7 +34,9 @@ def reply(request, value="100"):
 def ingest(session, value="100", transport=None, chaos=False):
     transport = transport or httpx.MockTransport(lambda request: reply(request, value))
     with httpx.Client(transport=transport) as http:
-        return run_ingest(session, http, "secret-key", START, END, chaos=chaos)
+        run = start_run(session, START, END, chaos=chaos)
+        run_ingest(session, run, http, "secret-key")
+    return run
 
 
 def count_stored(session):
@@ -78,6 +80,18 @@ def test_lasting_data_problem_is_reported_once(session):
     assert errors(session, second) == []
     # Grouped for triage by series: 8 Claude calls, not 1,344.
     assert len({e.signature for e in errors(session, first)}) == 8
+
+
+def test_only_one_run_at_a_time(session):
+    stuck = start_run(session, START, END)
+    with pytest.raises(RunInProgress):
+        start_run(session, START, END)
+
+    stuck.started_at = datetime.now(UTC) - timedelta(hours=2)
+    session.commit()
+    start_run(session, START, END)
+
+    assert (stuck.status, stuck.failure_reason) == ("failed", "stopped before finishing")
 
 
 def test_rejected_key_stops_the_run(session):

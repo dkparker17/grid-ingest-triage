@@ -1,7 +1,7 @@
 """Load EIA readings into grid_hourly, recording each run and API call."""
 
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 from sqlalchemy import func, select
@@ -12,26 +12,38 @@ from grid_ingest.checks import Finding, Key, check_region
 from grid_ingest.eia import DATASETS, REGIONS, AuthError, EiaClient, EiaError, Reading
 from grid_ingest.models import ApiCall, Error, GridHourly, IngestRun
 
+# A run that has been going this long was killed before it could finish.
+ABANDONED_AFTER = timedelta(hours=1)
+
 logger = logging.getLogger(__name__)
 
 
-def run_ingest(
-    session: Session,
-    http: httpx.Client,
-    api_key: str,
-    start: datetime,
-    end: datetime,
-    chaos: bool = False,
-) -> IngestRun:
-    """Load every region and dataset for the UTC hours from start up to, not including, end.
+class RunInProgress(Exception):
+    pass
+
+
+def start_run(session: Session, start: datetime, end: datetime, chaos: bool = False) -> IngestRun:
+    """Create a run for the UTC hours from start up to, not including, end. One at a time."""
+    session.execute(select(func.pg_advisory_xact_lock(1)))  # so two callers can't both start
+    for other in session.scalars(select(IngestRun).where(IngestRun.status == "running")):
+        if datetime.now(UTC) - other.started_at < ABANDONED_AFTER:
+            session.rollback()
+            raise RunInProgress("a run is already in progress")
+        other.status = "failed"
+        other.failure_reason = "stopped before finishing"
+    run = IngestRun(window_start=start, window_end=end, rows_upserted=0, chaos=chaos)
+    session.add(run)
+    session.commit()
+    return run
+
+
+def run_ingest(session: Session, run: IngestRun, http: httpx.Client, api_key: str) -> None:
+    """Load every region and dataset for the run's hours.
 
     Failed requests and bad data are saved to errors and the run carries on. Only a rejected
     API key stops it. A chaos run does everything except write to grid_hourly.
     """
-    run = IngestRun(window_start=start, window_end=end, rows_upserted=0, chaos=chaos)
-    session.add(run)
-    session.commit()
-    run_id = run.id
+    run_id, start, end, chaos = run.id, run.window_start, run.window_end, run.chaos
 
     def record(call: ApiCall) -> None:
         # Committed straight away so the log survives if the run fails.
@@ -73,7 +85,6 @@ def run_ingest(
     run.status = status
     run.finished_at = datetime.now(UTC)
     session.commit()
-    return run
 
 
 def save_request_error(

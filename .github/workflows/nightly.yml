@@ -1,0 +1,48 @@
+name: Nightly ingest
+
+on:
+  schedule:
+    - cron: "23 12 * * *" # 12:23 UTC, once the previous UTC day is published
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "UTC day to load (YYYY-MM-DD). Leave blank to catch up since the last run."
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-ingest
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+      EIA_API_KEY: ${{ secrets.EIA_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      RUN_DATE: ${{ inputs.date }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Check the secrets are set
+        run: |
+          for name in DATABASE_URL EIA_API_KEY ANTHROPIC_API_KEY; do
+            if [ -z "${!name}" ]; then echo "::error::The secret for $name is missing"; exit 1; fi
+          done
+      - run: pip install .
+      - run: alembic upgrade head
+      - name: Load grid data and triage errors
+        shell: bash # turns on pipefail, so a failed run fails the job
+        run: |
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          python -m grid_ingest run ${RUN_DATE:+--date "$RUN_DATE"} | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Close the summary
+        if: always()
+        run: echo '```' >> "$GITHUB_STEP_SUMMARY"

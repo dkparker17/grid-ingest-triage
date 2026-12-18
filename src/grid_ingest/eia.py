@@ -1,5 +1,6 @@
 """Client for the EIA Open Data API v2 (hourly grid monitor, form EIA-930)."""
 
+import logging
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -17,6 +18,9 @@ from tenacity import (
 )
 
 from grid_ingest.models import ApiCall
+
+# httpx logs full URLs at INFO, which would print the API key.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 BASE_URL = "https://api.eia.gov/v2/electricity/rto"
 PAGE_SIZE = 5000  # EIA's maximum rows per response
