@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/dkparker17/grid-ingest-triage/actions/workflows/ci.yml/badge.svg)](https://github.com/dkparker17/grid-ingest-triage/actions/workflows/ci.yml)
 
-A Python service that will pull hourly data for seven U.S. power-grid operators from the EIA Open Data API into PostgreSQL and use Claude to triage the errors it finds.
+A Python service that pulls hourly data for seven U.S. power-grid operators from the EIA Open Data API into PostgreSQL. Next it will use Claude to triage the errors it finds.
 
-**Status:** foundation in place (database, migrations, health check, CI). Ingest is next.
+**Status:** loads demand, forecast and generation by fuel for any UTC day. Retries and data checks are next.
 
 ## Run it
 
@@ -16,6 +16,13 @@ docker compose up --build
 ```
 
 Then open http://localhost:8000/health or http://localhost:8000/docs.
+
+To load a day of data, add a free [EIA API key](https://www.eia.gov/opendata/) to `.env`, then:
+
+```
+docker compose up -d
+docker compose exec api python -m grid_ingest run --date 2026-12-17
+```
 
 ## Develop
 
